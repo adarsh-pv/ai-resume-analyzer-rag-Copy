@@ -640,3 +640,132 @@ def test_startup_db_failure_fails_fast_in_production_and_warns_in_dev(
     with pytest.raises(OperationalError):
         with TestClient(prod_app):
             pass
+
+
+def test_production_mock_ai_opt_in_scenarios_and_health_status(tmp_path: Path) -> None:
+    """Verify mock AI activation, OpenAI key gating, security invariants, and /health output."""
+    base_prod = {
+        "_env_file": None,
+        "upload_dir": tmp_path,
+        "app_env": "production",
+        "jwt_secret_key": "a-very-strong-random-production-jwt-secret-key-999",
+        "database_url": "postgresql+psycopg://appuser:strongpass@db.internal:5432/prod_db",
+        "cors_origins": ["https://app.example.com"],
+    }
+
+    # 1. Development + mock enabled -> mock mode active (no OpenAI key required)
+    dev_mock = Settings(
+        _env_file=None,
+        upload_dir=tmp_path,
+        app_env="development",
+        mock_ai=True,
+        openai_api_key="",
+    )
+    assert dev_mock.is_mock_ai_active is True
+
+    # 2. Production + mock enabled + opt-in enabled + empty OpenAI key -> allowed & active
+    prod_mock = Settings(
+        **base_prod,
+        mock_ai=True,
+        allow_mock_ai_in_production=True,
+        openai_api_key="",
+    )
+    assert prod_mock.is_mock_ai_active is True
+    assert prod_mock.docs_enabled is False
+
+    # 3. Production + mock enabled + opt-in disabled -> rejected
+    with pytest.raises(ValidationError):
+        Settings(
+            **base_prod,
+            mock_ai=True,
+            allow_mock_ai_in_production=False,
+            openai_api_key="sk-live-configured-key-placeholder",
+        )
+
+    # 4. Staging / non-dev non-production + mock enabled -> rejected even with opt-in flag
+    with pytest.raises(ValidationError):
+        Settings(
+            **{**base_prod, "app_env": "staging"},
+            mock_ai=True,
+            allow_mock_ai_in_production=True,
+            openai_api_key="",
+        )
+
+    # 5. Production + mock disabled + valid OpenAI key -> allowed & mock inactive
+    prod_real = Settings(
+        **base_prod,
+        mock_ai=False,
+        allow_mock_ai_in_production=True,
+        openai_api_key="sk-live-configured-key-placeholder",
+    )
+    assert prod_real.is_mock_ai_active is False
+
+    # 6. Production + mock disabled + missing/placeholder OpenAI key -> rejected
+    with pytest.raises(ValidationError):
+        Settings(**base_prod, mock_ai=False, openai_api_key="")
+    with pytest.raises(ValidationError):
+        Settings(**base_prod, mock_ai=False, openai_api_key="your-openai-api-key-here")
+
+    # Security invariants remain enforced when production mock opt-in is active
+    with pytest.raises(ValidationError):
+        Settings(
+            **{**base_prod, "jwt_secret_key": "short"},
+            mock_ai=True,
+            allow_mock_ai_in_production=True,
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            **{**base_prod, "database_url": "postgresql+psycopg://postgres:postgres@db:5432/prod_db"},
+            mock_ai=True,
+            allow_mock_ai_in_production=True,
+        )
+    with pytest.raises(ValidationError):
+        Settings(
+            **{**base_prod, "cors_origins": ["*"]},
+            mock_ai=True,
+            allow_mock_ai_in_production=True,
+        )
+
+    # Health endpoint reports mock_ai=True in permitted production mock mode
+    class _HealthyPgResult:
+        def scalar_one(self) -> bool:
+            return True
+
+    class _HealthyPgSession:
+        def execute(self, _stmt: object) -> _HealthyPgResult:
+            return _HealthyPgResult()
+
+    # API dependency factories wire mock clients cleanly without requiring an OpenAI key
+    from app.api.v1.chat import get_rag_chat_service
+    from app.api.v1.documents import get_ingestion_service
+    from app.api.v1.resumes import get_resume_analyzer_service
+    from app.services.mock_ai import (
+        MockChatResponderClient,
+        MockEmbeddingClient,
+        MockResumeEvaluatorClient,
+    )
+
+    fake_db = _HealthyPgSession()
+    ing_svc = get_ingestion_service(db=fake_db, settings=prod_mock)
+    ana_svc = get_resume_analyzer_service(db=fake_db, settings=prod_mock)
+    chat_svc = get_rag_chat_service(db=fake_db, settings=prod_mock)
+    assert isinstance(ing_svc._embedding_client, MockEmbeddingClient)
+    assert isinstance(ana_svc._evaluator_client, MockResumeEvaluatorClient)
+    assert isinstance(chat_svc._embedding_client, MockEmbeddingClient)
+    assert isinstance(chat_svc._responder_client, MockChatResponderClient)
+    assert chat_svc._allow_auto_query_rewriter is False
+
+    prod_app = create_app(prod_mock)
+    prod_app.dependency_overrides[get_db] = lambda: _HealthyPgSession()
+    prod_app.dependency_overrides[get_settings] = lambda: prod_mock
+    try:
+        client = TestClient(prod_app)
+        resp = client.get("/api/v1/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["environment"] == "production"
+        assert body["mock_ai"] is True
+        assert body["pgvector_enabled"] is True
+    finally:
+        prod_app.dependency_overrides.clear()

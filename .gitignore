@@ -12,6 +12,7 @@ venv/
 .env.local
 .env.*
 !.env.example
+backend/.envtq
 
 # Uploaded documents
 uploads/

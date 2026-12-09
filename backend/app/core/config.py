@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     openai_embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = Field(default=1536, gt=0, le=4096)
     mock_ai: bool = False
+    allow_mock_ai_in_production: bool = False
 
     # Ingestion & Security Guardrails
     max_upload_size_mb: int = Field(default=10, gt=0, le=100)
@@ -97,10 +98,10 @@ class Settings(BaseSettings):
         if self.is_dev_environment:
             return self
 
-        if self.mock_ai:
+        if self.mock_ai and not self.is_mock_ai_active:
             raise ValueError(
-                f"MOCK_AI=true is only allowed when APP_ENV is one of "
-                f"{sorted(DEV_MOCK_ALLOWED_ENVS)}, got '{self.app_env}'."
+                "MOCK_AI=true requires a development environment "
+                "or explicit production opt-in via ALLOW_MOCK_AI_IN_PRODUCTION=true."
             )
         secret = self.jwt_secret_key.strip()
         if (
@@ -119,7 +120,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Production CORS_ORIGINS must specify explicit origins and cannot contain '*'."
             )
-        if self.openai_api_key.strip() in {"", "your-openai-api-key-here"}:
+        if not self.is_mock_ai_active and self.openai_api_key.strip() in {
+            "",
+            "your-openai-api-key-here",
+        }:
             raise ValueError("Production requires a configured OPENAI_API_KEY.")
         return self
 
@@ -137,8 +141,14 @@ class Settings(BaseSettings):
 
     @property
     def is_mock_ai_active(self) -> bool:
-        """Return True only when mock_ai is enabled in a permitted dev/test environment."""
-        return self.mock_ai and self.is_dev_environment
+        """Return True when mock_ai is enabled in dev/test or explicitly opted into in production."""
+        return self.mock_ai and (
+            self.is_dev_environment
+            or (
+                self.app_env.strip().lower() == "production"
+                and self.allow_mock_ai_in_production
+            )
+        )
 
     @property
     def max_upload_size_bytes(self) -> int:
